@@ -1,7 +1,9 @@
 import os
+import time
+from collections import defaultdict, deque
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
@@ -14,20 +16,47 @@ load_dotenv()
 client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
 MODEL = "gemini-3.5-flash-lite"
 
+# Websites allowed to call this API (comma separated). Locally it is the React dev server.
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    if o.strip()
+]
+
 with open("profile.md", encoding="utf-8") as f:
     SYSTEM_PROMPT = build_system_prompt(f.read())
 
 MAX_HISTORY = 11          # last 11 messages are enough for a short chat
 MAX_MESSAGE_CHARS = 500   # stops very long messages
 
+# Simple rate limit per visitor (IP address) so nobody can use up the free API quota
+RATE_LIMIT = 15           # points per window
+RATE_WINDOW = 60          # seconds
+CHAT_COST = 1
+FIT_COST = 3              # /fit makes more AI calls, so it costs more points
+_hits = defaultdict(deque)
+
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],  # React dev server; deployed URL is added later
-    allow_methods=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+def is_rate_limited(request: Request, cost: int) -> bool:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    ip = forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    now = time.time()
+    hits = _hits[ip]
+    while hits and now - hits[0] > RATE_WINDOW:
+        hits.popleft()
+    if len(hits) + cost > RATE_LIMIT:
+        return True
+    hits.extend([now] * cost)
+    return False
 
 
 class Message(BaseModel):
@@ -54,7 +83,14 @@ def starters():
 
 
 @app.post("/chat")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
+    if is_rate_limited(request, CHAT_COST):
+        return {
+            "answer": "You are asking very quickly. Please wait a minute and try again.",
+            "suggestions": [],
+            "show_photo": False,
+        }
+
     history = req.messages[-MAX_HISTORY:]
     while history and history[0].role != "user":   # Gemini history must start with a user message
         history = history[1:]
@@ -103,5 +139,7 @@ def chat(req: ChatRequest):
 
 
 @app.post("/fit")
-def fit(req: FitRequest):
+def fit(req: FitRequest, request: Request):
+    if is_rate_limited(request, FIT_COST):
+        return {"error": "Too many requests. Please wait a minute and try again."}
     return check_fit(req.job_description)
