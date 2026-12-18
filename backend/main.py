@@ -40,7 +40,7 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origins=ALLOWED_ORIGINS + ["https://sidhant-ai-portfolio.onrender.com"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
